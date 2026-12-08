@@ -109,6 +109,11 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     private var shuffleEnabled = false
     private var disposed = false
     private var hasStartedPlayback = false
+
+    /** Reloads after a stream error for the track at [retriesIndex], and where to resume. */
+    private var sourceRetries = 0
+    private var retriesIndex = -1
+    @Volatile private var resumeAfterRetryMs: Long? = null
     private var positionPollingJob: Job? = null
 
     private val _playerState = MutableStateFlow(PlayerState.IDLE)
@@ -175,6 +180,10 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
 
             override fun playing(mediaPlayer: MediaPlayer) {
                 hasStartedPlayback = true
+                resumeAfterRetryMs?.let { resumeMs ->
+                    resumeAfterRetryMs = null
+                    mediaPlayer.submit { if (!disposed) mediaPlayer.controls().setTime(resumeMs) }
+                }
                 _playerState.tryEmit(PlayerState.PLAYING)
                 volumeReapplyCount.set(0)
                 mediaPlayer.submit { if (!disposed) mediaPlayer.audio().setVolume(fadedVlcVolume()) }
@@ -239,6 +248,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             override fun error(mediaPlayer: MediaPlayer) {
                 _playerState.tryEmit(PlayerState.IDLE)
                 _error.tryEmit(IllegalStateException("VLC encountered a playback error"))
+                retryAfterError()
             }
 
             override fun nextItem(
@@ -300,6 +310,29 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
         mediaListPlayer.list().setMediaList(mediaList.newMediaListRef())
         startPositionPolling()
         startOutputPolling()
+    }
+
+    /**
+     * Nothing else recovers the player: after a stream error (network, or the proxy's "stream
+     * changed") it sits stopped until the user acts. Reload the same track where it was.
+     */
+    private fun retryAfterError() {
+        val index = currentIndex
+        if (index != retriesIndex) {
+            retriesIndex = index
+            sourceRetries = 0
+        }
+        if (sourceRetries >= MAX_SOURCE_RETRIES) return
+        val attempt = ++sourceRetries
+        val resumeMs = _position.value.inWholeMilliseconds
+        scope.launch {
+            delay(SOURCE_RETRY_DELAY_MS * attempt)
+            lock.withLock {
+                if (disposed || currentIndex != index || index !in currentPlaylist.indices) return@launch
+                resumeAfterRetryMs = resumeMs.takeIf { it > 0 }
+                mediaListPlayer.controls().play(index)
+            }
+        }
     }
 
     actual override suspend fun play() {
@@ -867,6 +900,8 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     private companion object {
         /** Input buffering in ms; also the delay before an equalizer change is heard. */
         const val VLC_CACHING_MS = 300
+        const val MAX_SOURCE_RETRIES = 5
+        const val SOURCE_RETRY_DELAY_MS = 1_000L
 
         private val OUTPUT_POLL = 3.seconds
 

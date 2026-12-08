@@ -366,6 +366,7 @@ val sharedModules = module {
     single { org.spotube.spotube.core.audioplayer.output.AudioOutputService(get(), get()) } withOptions { createdAtStart() }
     single { TrackAnalysisRepository(get<Database>().trackAnalysisDataStore) }
     single { TrackAnalysisService(get(), get(), get(), get(), get(), get()) } withOptions { createdAtStart() }
+    single { org.spotube.spotube.core.audioplayer.NextTrackPrefetcher(get(), get()) } withOptions { createdAtStart() }
     single { NormalizationService(get(), get(), get(), get()) } withOptions { createdAtStart() }
     single {
         CrossfadeService(get(), get(), jamActive = get<JamRoomService>().role.map { it != null }, hints = get<TrackAnalysisService>())

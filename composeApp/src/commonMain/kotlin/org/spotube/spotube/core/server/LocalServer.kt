@@ -52,7 +52,10 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okio.Path.Companion.toPath
 import org.koin.core.component.KoinComponent
+import org.koin.core.component.get
+import org.spotube.spotube.core.paths.Paths
 
 class LocalServer(
     settingsViewModel: SettingsViewModel,
@@ -89,6 +92,7 @@ class LocalServer(
     }.stateIn(scope, SharingStarted.WhileSubscribed(5_000), null)
 
     private val cachedCacheEnabled = MutableStateFlow(false)
+    private val cachedCacheLimitMB = MutableStateFlow(-1L)
 
     private val streamProxy by lazy {
         StreamProxy(
@@ -98,12 +102,16 @@ class LocalServer(
             audioPlayerQueue = audioPlayerQueue,
             isCachingEnabled = { cachedCacheEnabled.value },
             activePort = { activePort.value },
-            scope = scope)
+            scope = scope,
+            sessionDir = get<Paths>().getApplicationCacheDirPath().toPath() / "stream-session",
+            // The music cache's limit; "unlimited" still keeps one session's downloads bounded.
+            sessionLimitBytes = { cachedCacheLimitMB.value.takeIf { it > 0 }?.let { it * 1024 * 1024 } ?: SESSION_DEFAULT_LIMIT_BYTES })
     }
 
     companion object {
         private const val HOST_LOCAL = "127.0.0.1"
         private const val HOST_LAN = "0.0.0.0"
+        private const val SESSION_DEFAULT_LIMIT_BYTES = 2L * 1024 * 1024 * 1024
     }
 
     init {
@@ -122,6 +130,7 @@ class LocalServer(
                 .collect { settings ->
                     if (settings != null) {
                         cachedCacheEnabled.value = settings.enableMusicCaching
+                        cachedCacheLimitMB.value = settings.cacheSizeLimitMB
                     }
                 }
         }

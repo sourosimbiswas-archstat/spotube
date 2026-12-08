@@ -54,4 +54,13 @@ class StreamProxyHeadersTest {
         assertNull(forwarded["Alt-Svc"])
         assertNull(forwarded["Cache-Control"])
     }
+
+    @Test
+    fun `range start tells a resume from a fresh start`() {
+        assertEquals(0L, rangeRequestStart("bytes=0-"))
+        assertEquals(3235840L, rangeRequestStart("bytes=3235840-"))
+        assertEquals(100L, rangeRequestStart(" bytes=100-199 "))
+        assertNull(rangeRequestStart("bytes=-500"))     // suffix: last 500 bytes
+        assertNull(rangeRequestStart("bytes=0-1,5-9"))  // multiple ranges
+    }
 }

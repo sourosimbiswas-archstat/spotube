@@ -48,11 +48,14 @@ import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okio.FileSystem
 import okio.IOException
+import okio.Path
 import okio.Path.Companion.toPath
 import okio.SYSTEM
 import okio.buffer
@@ -68,12 +71,44 @@ internal class StreamProxy(
     private val audioPlayerQueue: AudioPlayerQueue,
     private val isCachingEnabled: () -> Boolean,
     private val activePort: () -> Int?,
-    private val scope: CoroutineScope): KoinComponent {
+    private val scope: CoroutineScope,
+    /** Where this session's downloads go (cleared at start); null streams everything directly. */
+    sessionDir: Path? = null,
+    sessionLimitBytes: () -> Long = { Long.MAX_VALUE }): KoinComponent {
     val logger by injectLogger<StreamProxy>()
 
     companion object {
         private const val HOST = "127.0.0.1"
+
+        /** A 5xx or dropped connection is usually gone a moment later: same link 3 more times over ~15 s first. */
+        internal val TRANSIENT_RETRY_DELAYS_MS = listOf(2_000L, 5_000L, 8_000L)
+
+        /** On a GET of /stream/<id>: download only this many seconds of the track, answer at once (next-track prefetch). */
+        const val PREFETCH_SECONDS_HEADER = "X-Spotube-Prefetch-Seconds"
     }
+
+    private val sessionAudio = sessionDir?.let { dir ->
+        SessionAudioCache(
+            dir = dir,
+            httpClient = httpClient,
+            scope = scope,
+            resolveUrl = { trackId, forceRefresh ->
+                streamingUrlRepository.resolveStreamInfo(trackId, forceRefresh)
+                    ?.takeIf { it.protocol == StreamProtocol.PROGRESSIVE }?.url
+            },
+            invalidateUrl = { trackId, url -> streamingUrlRepository.invalidateCachedStreamUrl(trackId, url) },
+            sizeLimitBytes = sessionLimitBytes,
+            onComplete = ::storeInMusicCache,
+            log = { logger.i { "[Session] $it" } })
+    }
+
+    /**
+     * Size of the file each track's link last served from its start. A later range request that
+     * gets a different size is a different file (the link was replaced by another source), so its
+     * bytes must not be spliced onto what the player already has.
+     * shortcut: one entry per track played this session; bound it if sessions reach many thousands of tracks.
+     */
+    private val fileSizes = MutableStateFlow<Map<String, Long>>(emptyMap())
 
     private val fileSystem = FileSystem.SYSTEM
     private val streamingInProgress = mutableSetOf<String>()
@@ -104,8 +139,22 @@ internal class StreamProxy(
                 "connection=${call.request.headers[HttpHeaders.Connection]} caching=${isCachingEnabled()}"
         }
 
+        val cachedEntry = if (isCachingEnabled()) cacheManager.findCachedEntry(trackId) else null
+        call.request.headers[PREFETCH_SECONDS_HEADER]?.toIntOrNull()?.let { seconds ->
+            if (cachedEntry == null) sessionAudio?.prefetch(trackId, seconds, getTrackMetadata(trackId)?.durationMs ?: 0L)
+            call.respond(HttpStatusCode.Accepted)
+            return
+        }
+        if (cachedEntry == null && requestMethod == HttpMethod.Get && sessionAudio != null) {
+            val rangeStart = call.request.headers[HttpHeaders.Range]?.let(::rangeRequestStart) ?: 0L
+            val served = sessionAudio.serve(call, trackId, getTrackMetadata(trackId)?.durationMs ?: 0L) { size ->
+                fileChanged(call, trackId, rangeStart, size)
+            }
+            if (served) return
+            logger.d { "Track $trackId not served from the session download; streaming directly" }
+        }
+
         if (isCachingEnabled()) {
-            val cachedEntry = cacheManager.findCachedEntry(trackId)
             if (cachedEntry != null) {
                 val (filePath, entry) = cachedEntry
                 logger.d { "Serving track $trackId from cache" }
@@ -340,13 +389,21 @@ internal class StreamProxy(
 
         var currentUrl = streamUrl
         var attemptedRefresh = false
+        var transientRetries = 0
         val upstreamStart = TimeSource.Monotonic.markNow()
+        val rangeStart = call.request.headers[HttpHeaders.Range]?.let(::rangeRequestStart) ?: 0L
 
+        // Error ladder: a brief failure retries the same link; a dead link (or one still failing
+        // after the retries) is dropped and the plugin asked for a fresh one, once. Only when that
+        // fails too does the player get the error.
+        //
         // `request()` buffers the whole body before returning, which stalls the player until
         // the full track is downloaded. `execute {}` hands over the response as soon as headers
         // arrive so the body can be streamed.
         while (true) {
             var retryUrl: String? = null
+            var retrySame = false
+            var responding = false
             val failure = runCatching {
                 httpClient.prepareRequest(currentUrl) {
                     method = requestMethod
@@ -361,21 +418,22 @@ internal class StreamProxy(
                             "headers=${response.headers.entries().joinToString { "${it.key}=${it.value}" }}"
                     }
                     if (response.status.value < 400) {
+                        responding = true
+                        val size = fileSize(response)
+                        if (requestMethod == HttpMethod.Get && size != null && fileChanged(call, trackId, rangeStart, size)) return@execute
                         respondWithUpstream(call, response, trackId, requestMethod)
                         return@execute
                     }
 
-                    logger.w { "Upstream stream request failed for track $trackId with status ${response.status.value}" }
-                    streamingUrlRepository.invalidateCachedStreamUrl(trackId, currentUrl)
-
-                    if (!attemptedRefresh) {
-                        val refreshedUrl =
-                            streamingUrlRepository.resolveStreamInfo(trackId, forceRefresh = true)?.url
-                        if (!refreshedUrl.isNullOrBlank() && refreshedUrl != currentUrl) {
-                            retryUrl = refreshedUrl
-                            return@execute
-                        }
+                    val status = response.status.value
+                    logger.w { "Upstream stream request failed for track $trackId with status $status" }
+                    if (status >= 500 && transientRetries < TRANSIENT_RETRY_DELAYS_MS.size) {
+                        retrySame = true
+                        return@execute
                     }
+                    retryUrl = refreshedUrl(trackId, currentUrl, attemptedRefresh)
+                    if (retryUrl != null) return@execute
+                    responding = true
                     respondWithUpstream(call, response, trackId, requestMethod)
                 }
             }.exceptionOrNull()
@@ -388,16 +446,85 @@ internal class StreamProxy(
                     return
                 }
                 logger.w(failure) { "Failed to fetch upstream stream for track $trackId" }
-                // Throws if the response already started streaming; nothing more to send then
-                runCatching { call.respond(HttpStatusCode.BadGateway, "Failed to fetch upstream stream") }
-                return
+                // Once bytes went out the player reconnects itself, with a range from where it stopped.
+                if (responding) {
+                    runCatching { call.respond(HttpStatusCode.BadGateway, "Failed to fetch upstream stream") }
+                    return
+                }
+                if (transientRetries < TRANSIENT_RETRY_DELAYS_MS.size) {
+                    retrySame = true
+                } else {
+                    retryUrl = refreshedUrl(trackId, currentUrl, attemptedRefresh)
+                    if (retryUrl == null) {
+                        runCatching { call.respond(HttpStatusCode.BadGateway, "Failed to fetch upstream stream") }
+                        return
+                    }
+                }
             }
 
+            if (retrySame) {
+                val wait = TRANSIENT_RETRY_DELAYS_MS[transientRetries++]
+                logger.d { "Retrying the same link for track $trackId in ${wait}ms (attempt $transientRetries)" }
+                delay(wait)
+                continue
+            }
             val next = retryUrl ?: return
             logger.d { "Retrying stream for track $trackId using refreshed URL" }
             currentUrl = next
             attemptedRefresh = true
+            transientRetries = 0
         }
+    }
+
+    /**
+     * Records the size of the file a track's link serves from its start. A request resuming
+     * mid-file that meets a different size gets 409 (answered here, returns true): the player
+     * reloads the track at its position instead of splicing two files.
+     */
+    private suspend fun fileChanged(call: ApplicationCall, trackId: String, rangeStart: Long, size: Long): Boolean {
+        val known = fileSizes.value[trackId]
+        if (rangeStart > 0 && known != null && size != known) {
+            logger.w { "Track $trackId now streams a different file ($known -> $size bytes); asking the player to reload it" }
+            fileSizes.update { it - trackId }
+            call.respond(HttpStatusCode.Conflict, "Stream changed, reload")
+            return true
+        }
+        if (rangeStart == 0L) fileSizes.update { it + (trackId to size) }
+        return false
+    }
+
+    /** A complete session download goes to the music cache (when on), as the proxy's own downloads do. */
+    private suspend fun storeInMusicCache(trackId: String, file: Path, size: Long, contentType: String) {
+        if (!isCachingEnabled() || cacheManager.findCachedEntry(trackId) != null) return
+        val track = getTrackMetadata(trackId) ?: return
+        val filename = cacheManager.resolveCacheFilename(track, contentType)
+        val dir = cacheManager.resolveCacheDir()
+        fileSystem.createDirectories(dir)
+        val part = dir / "$filename.part".toPath()
+        try {
+            // Copied, not moved: the player may still be reading the session file.
+            fileSystem.copy(file, part)
+            fileSystem.atomicMove(part, dir / filename.toPath())
+        } finally {
+            if (fileSystem.exists(part)) fileSystem.delete(part)
+        }
+        cacheManager.commitCacheEntry(trackId = trackId, filename = filename, sizeBytes = size, contentType = contentType)
+        runCatching { cacheManager.evictIfNeeded() }.onFailure { error -> logger.w(error) { "Audio cache eviction failed" } }
+    }
+
+    /** Drops the failed link and asks the plugin for a fresh one, once per request; null if there is none. */
+    private suspend fun refreshedUrl(trackId: String, failedUrl: String, attemptedRefresh: Boolean): String? {
+        streamingUrlRepository.invalidateCachedStreamUrl(trackId, failedUrl)
+        if (attemptedRefresh) return null
+        val refreshed = streamingUrlRepository.resolveStreamInfo(trackId, forceRefresh = true)?.url
+        return refreshed?.takeIf { it.isNotBlank() && it != failedUrl }
+    }
+
+    /** The whole file's size: from Content-Range on a 206, Content-Length on a 200. */
+    private fun fileSize(response: HttpResponse): Long? = when (response.status) {
+        HttpStatusCode.PartialContent -> response.headers[HttpHeaders.ContentRange]?.substringAfterLast('/')?.trim()?.toLongOrNull()
+        HttpStatusCode.OK -> response.headers[HttpHeaders.ContentLength]?.trim()?.toLongOrNull()
+        else -> null
     }
 
     private suspend fun respondWithUpstream(
@@ -722,5 +849,9 @@ internal fun wholeFileRangeTotal(contentRange: String?): Long? {
 }
 
 /** Whether a `Range` request header asks for the file from its first byte (`bytes=0-...`). */
+/** First byte asked for by a `bytes=N-…` range; null for anything else (suffix or multiple ranges). */
+internal fun rangeRequestStart(range: String): Long? =
+    range.trim().removePrefix("bytes=").takeIf { ',' !in it }?.substringBefore('-')?.trim()?.toLongOrNull()
+
 internal fun wholeFileRangeRequest(range: String): Boolean =
     range.trim().removePrefix("bytes=").trim().startsWith("0-")

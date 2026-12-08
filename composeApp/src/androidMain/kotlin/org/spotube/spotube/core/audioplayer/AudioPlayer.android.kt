@@ -33,6 +33,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -383,7 +384,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
                 _error.tryEmit(error)
                 // Nothing else recovers the player: after a network error it sits idle until the
                 // user presses play. Re-prepare, which resumes at the same position.
-                if (error.errorCode !in IO_ERROR_CODES || sourceRetries >= MAX_SOURCE_RETRIES) return
+                if (!error.isRecoverable() || sourceRetries >= MAX_SOURCE_RETRIES) return
                 val attempt = ++sourceRetries
                 scope.launch {
                     delay(SOURCE_RETRY_DELAY_MS * attempt)
@@ -990,8 +991,16 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
-            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
         )
+
+        /** The stream proxy answers 409 when a track's link now points at another file: reload it. */
+        const val STREAM_CHANGED_STATUS = 409
+
+        /** A network failure, or the proxy's "stream changed". Not 404/502: those mean the track has no working source. */
+        fun PlaybackException.isRecoverable(): Boolean =
+            errorCode in IO_ERROR_CODES ||
+                (errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
+                    (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode == STREAM_CHANGED_STATUS)
         const val DUCK_VOLUME_MULTIPLIER = 0.2f
 
         /** How early the hand-over begins: time to line the tail up with the main player. */
