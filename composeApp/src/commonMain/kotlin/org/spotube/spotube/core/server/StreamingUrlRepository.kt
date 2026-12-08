@@ -36,6 +36,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.koin.core.component.KoinComponent
 import kotlin.math.abs
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 data class CachedStreamUrl(
@@ -78,7 +79,11 @@ class StreamingUrlRepository(
     private val audioPlayerQueue: AudioPlayerQueue,
     private val matchedTracksRepository: TrackSourceRepository,
     private val settingsRepository: UserSettingsSource,
-    private val streamUrlCacheTtlMs: Long = 30.seconds.inWholeMilliseconds) : KoinComponent {
+    private val streamUrlCacheTtlMs: Long = 30.seconds.inWholeMilliseconds,
+    // The player reconnects to a progressive stream after any stall. Re-asking the plugin then kept it
+    // waiting past its read timeout; a URL that did expire is refreshed by StreamProxy on its 4xx.
+    // Manifests keep the short TTL: their requests have no such refresh.
+    private val progressiveStreamUrlCacheTtlMs: Long = 30.minutes.inWholeMilliseconds) : KoinComponent {
 
     private val logger by injectLogger<StreamingUrlRepository>()
     private val streamUrlCacheMutex = Mutex()
@@ -312,7 +317,8 @@ class StreamingUrlRepository(
         source: AudioSource.Streamed,
         selectedStream: AudioStream,
         pluginId: String) {
-        val expiresAtMs = Clock.System.now().toEpochMilliseconds() + streamUrlCacheTtlMs
+        val ttlMs = if (info.protocol == StreamProtocol.PROGRESSIVE) progressiveStreamUrlCacheTtlMs else streamUrlCacheTtlMs
+        val expiresAtMs = Clock.System.now().toEpochMilliseconds() + ttlMs
         streamUrlCacheMutex.withLock {
             streamUrlCache[trackId] = CachedStreamUrl(
                 url = info.url,

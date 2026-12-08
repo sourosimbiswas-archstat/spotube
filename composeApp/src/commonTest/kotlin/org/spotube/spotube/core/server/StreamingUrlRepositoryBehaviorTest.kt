@@ -89,7 +89,7 @@ class StreamingUrlRepositoryBehaviorTest {
         protocol = StreamProtocol.PROGRESSIVE,
         bitrate = bitrate)
 
-    private class Harness(cacheTtlMs: Long = 30_000) {
+    private class Harness(cacheTtlMs: Long = 30_000, progressiveCacheTtlMs: Long = cacheTtlMs) {
         val queue = FakeStreamingAudioPlayerQueue()
         val matchedTracksRepository = FakeTrackSourceRepository()
         val settings = FakeUserSettingsSource()
@@ -99,7 +99,8 @@ class StreamingUrlRepositoryBehaviorTest {
             audioPlayerQueue = queue,
             matchedTracksRepository = matchedTracksRepository,
             settingsRepository = settings,
-            streamUrlCacheTtlMs = cacheTtlMs)
+            streamUrlCacheTtlMs = cacheTtlMs,
+            progressiveStreamUrlCacheTtlMs = progressiveCacheTtlMs)
 
         fun selectPlugin(pluginId: String, audioAPI: FakeAudioAPI = FakeAudioAPI()): FakeAudioPluginService {
             val service = FakeAudioPluginService(pluginId, audioAPI)
@@ -293,6 +294,22 @@ class StreamingUrlRepositoryBehaviorTest {
         h.repository.resolveStreamInfo(t)
 
         assertEquals(2, plugin.audioAPI.getStreamsByTrackCallCount)
+    }
+
+    @Test
+    fun `progressive urls outlive the manifest ttl`() = kotlinx.coroutines.runBlocking {
+        val h = Harness(cacheTtlMs = 10, progressiveCacheTtlMs = 60_000)
+        val t = track("t1")
+        val plugin = h.selectPlugin("pluginA")
+        plugin.audioAPI.onGetStreamsByTrack = {
+            listOf(streamedSource("src1", listOf(stream("https://example.com/1.opus"))))
+        }
+
+        h.repository.resolveStreamInfo(t)
+        kotlinx.coroutines.delay(50)
+        h.repository.resolveStreamInfo(t)
+
+        assertEquals(1, plugin.audioAPI.getStreamsByTrackCallCount)
     }
 
     @Test

@@ -31,7 +31,11 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -255,7 +259,35 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
             false
         )
         .setHandleAudioBecomingNoisy(true)
+        // Reads go to the local StreamProxy, which can wait on a plugin re-resolving the URL and
+        // on a slow upstream host: Media3's 8s default read timeout ended playback mid-track.
+        .setMediaSourceFactory(
+            DefaultMediaSourceFactory(
+                DefaultDataSource.Factory(
+                    appContext,
+                    DefaultHttpDataSource.Factory()
+                        .setConnectTimeoutMs(STREAM_TIMEOUT_MS)
+                        .setReadTimeoutMs(STREAM_TIMEOUT_MS)
+                )
+            )
+        )
+        // Buffer further ahead than the 50s default (capped in bytes for hi-res FLAC), so a host
+        // whose speed swings around the stream's bitrate is ridden out instead of stalling.
+        .setLoadControl(
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    MIN_BUFFER_MS,
+                    MAX_BUFFER_MS,
+                    DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
+                    DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
+                )
+                .setTargetBufferBytes(MAX_BUFFER_BYTES)
+                .build()
+        )
         .build()
+
+    // Source errors retried for the current track; reset once it plays again.
+    private var sourceRetries = 0
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -327,6 +359,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     init {
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) sourceRetries = 0
                 syncPlaybackState(playbackState)
             }
 
@@ -348,6 +381,16 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
 
             override fun onPlayerError(error: PlaybackException) {
                 _error.tryEmit(error)
+                // Nothing else recovers the player: after a network error it sits idle until the
+                // user presses play. Re-prepare, which resumes at the same position.
+                if (error.errorCode !in IO_ERROR_CODES || sourceRetries >= MAX_SOURCE_RETRIES) return
+                val attempt = ++sourceRetries
+                scope.launch {
+                    delay(SOURCE_RETRY_DELAY_MS * attempt)
+                    if (!disposed && exoPlayer.playbackState == Player.STATE_IDLE && exoPlayer.playerError != null) {
+                        exoPlayer.prepare()
+                    }
+                }
             }
 
             override fun onRepeatModeChanged(repeatMode: Int) {
@@ -936,6 +979,19 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
     }
 
     private companion object {
+        const val STREAM_TIMEOUT_MS = 30_000
+        const val MIN_BUFFER_MS = 120_000
+        const val MAX_BUFFER_MS = 300_000
+        /** ~4 min of 24-bit/96 kHz FLAC, minutes more of anything smaller. */
+        const val MAX_BUFFER_BYTES = 64 * 1024 * 1024
+        const val MAX_SOURCE_RETRIES = 5
+        const val SOURCE_RETRY_DELAY_MS = 1_000L
+        val IO_ERROR_CODES = setOf(
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+        )
         const val DUCK_VOLUME_MULTIPLIER = 0.2f
 
         /** How early the hand-over begins: time to line the tail up with the main player. */
